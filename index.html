@@ -336,8 +336,8 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
 
   /* ================= settings (driven by the panel) ================= */
   const P = {
-    spot: 3.4, kelvin: 3600, rim: 1.8, ambient: 0.14, beams: 0.5, bulbs: 2.6, haze: 0.35,
-    tilt: true, focus: 0.5, range: 0.13, blur: 1.6, bloom: 0.42, bloomRadius: 0.45, exposure: 0.95, saturation: 1.12, vignette: 0.7, grain: 0.04,
+    spot: 3.8, kelvin: 3300, rim: 2.2, ambient: 0.1, beams: 0.5, bulbs: 2.6, haze: 0.35,
+    tilt: true, focus: 0.5, range: 0.13, blur: 1.6, dofRange: 2.2, dofBlur: 6, dofShift: 0, bloom: 0.38, bloomRadius: 0.45, exposure: 0.95, saturation: 1.12, vignette: 0.6, grain: 0.035,
     ao: 1.2, aoRadius: 0.8, grade: 1.0, contrast: 0.45, ca: 0.6,
     orbit: true, autoRotate: true,
     speed: 1.0, cheer: true, dust: true, music: 0.5,
@@ -469,12 +469,61 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     side: THREE.BackSide
   });
 
+
+  /* ================= weathering: procedural wear layered onto the environment materials ================= */
+  // world-space value noise drives: albedo mottling, roughness variation (about +-0.12), dust settling on up-facing
+  // surfaces, grime creeping up from the floor, and lighter worn edges where the shading normal changes fast.
+  // Values are baked into the shader text (customProgramCacheKey keeps each setting its own program).
+  const WEATHER_GLSL = [
+    'varying vec3 vWPos; varying vec3 vWNrm;',
+    'float wh(vec3 p){ p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }',
+    'float wn(vec3 p){ vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);',
+    '  return mix(mix(mix(wh(i), wh(i + vec3(1,0,0)), f.x), mix(wh(i + vec3(0,1,0)), wh(i + vec3(1,1,0)), f.x), f.y),',
+    '             mix(mix(wh(i + vec3(0,0,1)), wh(i + vec3(1,0,1)), f.x), mix(wh(i + vec3(0,1,1)), wh(i + vec3(1,1,1)), f.x), f.y), f.z); }',
+    'float wfbm(vec3 p){ return wn(p) * 0.5 + wn(p * 2.03 + 7.1) * 0.3 + wn(p * 4.1 + 3.3) * 0.2; }'
+  ].join('\n');
+  function weather(mat, o) {
+    o = Object.assign({ scale: 2.2, mottle: .07, rough: .12, dust: .3, grime: .25, grimeH: .8, edge: .25, floorY: 0, scuffR: 0 }, o || {});
+    const f = v => (+v).toFixed(4);
+    const key = 'wx' + Object.values(o).join('_');
+    mat.extensions = Object.assign(mat.extensions || {}, { derivatives: true });
+    mat.customProgramCacheKey = () => key;
+    mat.onBeforeCompile = sh => {
+      sh.vertexShader = 'varying vec3 vWPos; varying vec3 vWNrm;\n' + sh.vertexShader.replace('#include <begin_vertex>', [
+        '#include <begin_vertex>',
+        'vec4 wxp = vec4(transformed, 1.0); vec3 wxn = objectNormal;',
+        '#ifdef USE_INSTANCING', 'wxp = instanceMatrix * wxp; wxn = mat3(instanceMatrix) * wxn;', '#endif',
+        'vWPos = (modelMatrix * wxp).xyz; vWNrm = normalize(mat3(modelMatrix) * wxn);'].join('\n'));
+      sh.fragmentShader = WEATHER_GLSL + '\n' + sh.fragmentShader
+        .replace('#include <color_fragment>', [
+          '#include <color_fragment>',
+          'vec3 wP = vWPos * ' + f(o.scale) + ';',
+          'float wN = wfbm(wP); float wN2 = wn(wP * 6.0 + 11.0);',
+          'vec3 wNr = normalize(vWNrm);',
+          'diffuseColor.rgb *= 1.0 + (wN - 0.5) * 2.0 * ' + f(o.mottle) + ';',
+          'float wDust = smoothstep(0.55, 0.95, abs(wNr.y)) * step(0.0, wNr.y) * smoothstep(0.35, 0.75, wN2 * 0.6 + wN * 0.6) * ' + f(o.dust) + ';',
+          'diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.5, 0.44, 0.36) * (0.85 + 0.3 * wN2), wDust);',
+          'float wG = (1.0 - smoothstep(0.0, ' + f(o.grimeH) + ', vWPos.y - ' + f(o.floorY) + ')) * (0.6 + 0.8 * wN) * ' + f(o.grime) + ';',
+          'diffuseColor.rgb *= 1.0 - clamp(wG, 0.0, 0.6);',
+          'float wE = clamp(length(fwidth(wNr)) * 6.0 - 0.15, 0.0, 1.0) * smoothstep(0.35, 0.7, wN2) * ' + f(o.edge) + ';',
+          'diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 1.35 + 0.06, wE);',
+          o.scuffR ? 'float wR = length(vWPos.xz); float wS = exp(-pow((wR - ' + f(o.scuffR) + ') / 0.55, 2.0)) * smoothstep(0.3, 0.8, wn(vec3(vWPos.xz * 9.0, 1.0))) * 0.22; diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.7 + vec3(0.05, 0.04, 0.03), wS);' : 'float wS = 0.0;'
+        ].join('\n'))
+        .replace('#include <roughnessmap_fragment>', [
+          '#include <roughnessmap_fragment>',
+          'roughnessFactor = clamp(roughnessFactor + (wN - 0.5) * 2.0 * ' + f(o.rough) + ' + wDust * 0.35 + wS * 0.3 - wE * 0.15, 0.04, 1.0);'
+        ].join('\n'));
+    };
+    mat.needsUpdate = true;
+    return mat;
+  }
+
   /* ================= lights ================= */
   // three-point stage rig: a hard warm key from above, coloured rim/back lights, a dim cool fill and very little ambient
-  const amb = new THREE.HemisphereLight(LIN(0xffe2c0), LIN(0x2a1420), P.ambient); scene.add(amb);
+  const amb = new THREE.HemisphereLight(LIN(0xffe2b8), LIN(0x1e2a55), P.ambient); scene.add(amb);
   const room = new THREE.DirectionalLight(LIN(0xffe9d0), .28); room.position.set(-20, 30, 25); scene.add(room);
   const fill = new THREE.DirectionalLight(LIN(0x7f9cff), .22); fill.position.set(-14, 6, 18); scene.add(fill);
-  const key = new THREE.SpotLight(0xffffff, P.spot, 0, .6, .5, 1);
+  const key = new THREE.SpotLight(0xffffff, P.spot, 0, .44, .55, 1);
   key.position.set(3, 24, 12); key.target.position.set(0, 0, -.5);
   key.castShadow = true; key.shadow.mapSize.set(2048, 2048); key.shadow.bias = -0.0004; key.shadow.normalBias = .02;
   key.shadow.camera.near = 10; key.shadow.camera.far = 50;
@@ -482,6 +531,9 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   const rimL = new THREE.SpotLight(LIN(0xff4fa3), P.rim, 0, .5, .75, 1); rimL.position.set(-10, 9, -8); rimL.target.position.set(0, 1.2, 0);
   const rimR = new THREE.SpotLight(LIN(0x4fb6ff), P.rim, 0, .5, .75, 1); rimR.position.set(10, 9, -8); rimR.target.position.set(0, 1.2, 0);
   scene.add(rimL, rimL.target, rimR, rimR.target);
+  // cool 7000K wash over the stands so the audience reads as a dim blue-ish ring around the warm stage (about 8:1)
+  const audL = new THREE.SpotLight(0xffffff, .6, 0, .75, .9, 1); audL.position.set(0, 13, 14); audL.target.position.set(0, .8, -1);
+  scene.add(audL, audL.target);
   function kelvinRGB(k) {
     const t = k / 100; let r, g, b;
     r = t <= 66 ? 255 : 329.7 * Math.pow(t - 60, -0.1332);
@@ -495,7 +547,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   function applyLights() {
     key.intensity = P.spot * LM.key; key.color.copy(kelvinRGB(P.kelvin));
     rimL.intensity = rimR.intensity = P.rim * LM.rim; amb.intensity = P.ambient * LM.amb;
-    room.intensity = .28 * LM.room; fill.intensity = .22 * LM.fill;
+    room.intensity = .2 * LM.room; fill.intensity = .18 * LM.fill; audL.intensity = .35 * LM.fill; audL.color.copy(kelvinRGB(7000));
     beamMat.uniforms.intensity.value = P.beams * LM.beam; hazeMats.forEach(m => m.opacity = P.haze * m.userData.base * LM.haze);
   }
 
@@ -503,36 +555,104 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   const table = mk(new THREE.PlaneGeometry(140, 140), new THREE.MeshStandardMaterial({ map: tableTex, roughness: .5, metalness: 0, envMapIntensity: .6 }), 0, -1.6, 0, scene);
   table.rotation.x = -Math.PI / 2; table.castShadow = false;
   const BASE_R = 10.6;
-  const plinth = mk(C(BASE_R, BASE_R + .15, 1.6, 96), new THREE.MeshStandardMaterial({ map: oakTex, roughness: .55, envMapIntensity: .7 }), 0, -.8, 0, scene);
-  const baseTrim = mk(new THREE.TorusGeometry(BASE_R + .02, .09, 10, 120), GOLD, 0, 0, 0, scene); baseTrim.rotation.x = Math.PI / 2;
-  const groundTop = mk(new THREE.CircleGeometry(BASE_R, 96), new THREE.MeshStandardMaterial({ map: sawdustTex, roughness: .95 }), 0, .001, 0, scene);
+  // three-tier moulded plinth: dark walnut foot, ogee step, oak body with a cove moulding, then a cut-away band of earth
+  // strata under the sawdust (the "slice of ground" a museum diorama sits on)
+  const walnutTex = canvasTex(1024, 128, woodDraw('#4a2716', '#24100a', '#6d3c22', 23), 6, 1);
+  const plinthFoot = mk(C(BASE_R + .62, BASE_R + .68, .26, 128), new THREE.MeshStandardMaterial({ map: walnutTex, roughness: .5, envMapIntensity: .7 }), 0, -1.47, 0, scene);
+  const ogee = mk(new THREE.LatheGeometry([[BASE_R + .62, 0], [BASE_R + .6, .05], [BASE_R + .44, .1], [BASE_R + .34, .2], [BASE_R + .3, .26]].map(p => new THREE.Vector2(p[0], p[1])), 128), plinthFoot.material, 0, -1.34, 0, scene);
+  const bodyTex = canvasTex(2048, 256, (x, w, h) => {
+    const r = rnd(77); x.fillStyle = '#b07d4b'; x.fillRect(0, 0, w, h);
+    for (let i = 0; i < 70; i++) { const y = r() * h, amp = 4 + r() * 14, f = .002 + r() * .004, ph = r() * 9;
+      x.strokeStyle = r() > .45 ? '#7a4f2c' : '#d2a26c'; x.globalAlpha = .12 + r() * .25; x.lineWidth = 1 + r() * 3; x.beginPath();
+      for (let px = 0; px <= w; px += 12) x.lineTo(px, y + Math.sin(px * f + ph) * amp + Math.sin(px * f * 3.1 + ph) * amp * .25); x.stroke(); }
+    x.globalAlpha = 1; for (let k = 0; k < 6; k++) { x.fillStyle = 'rgba(60,30,12,.55)'; x.fillRect(k * w / 6, 0, 2, h); } // stave joints
+  }, 3, 1);
+  const plinth = mk(C(BASE_R + .2, BASE_R + .26, 1.02, 128), new THREE.MeshStandardMaterial({ map: bodyTex, roughness: .55, envMapIntensity: .7 }), 0, -.57, 0, scene);
+  const cove = mk(new THREE.LatheGeometry([[BASE_R + .2, 0], [BASE_R + .3, .02], [BASE_R + .36, .07], [BASE_R + .34, .12], [BASE_R + .24, .14], [BASE_R + .02, .16]].map(p => new THREE.Vector2(p[0], p[1])), 128), plinthFoot.material, 0, -.06, 0, scene);
+  const strataTex = canvasTex(1024, 128, (x, w, h) => {
+    const r = rnd(41), bands = [['#6b4a2e', .0], ['#4a3020', .22], ['#7d6346', .4], ['#3b2a1f', .58], ['#5b4636', .74], ['#2c211b', .9]];
+    bands.forEach(([c, y0], i) => { x.fillStyle = c; x.beginPath(); x.moveTo(0, y0 * h);
+      for (let px = 0; px <= w; px += 8) x.lineTo(px, y0 * h + Math.sin(px * .02 + i * 2) * 3 + Math.sin(px * .11 + i) * 1.5);
+      x.lineTo(w, h); x.lineTo(0, h); x.fill(); });
+    for (let i = 0; i < 700; i++) { x.fillStyle = ['#a99377', '#2a1c14', '#8c7a63', '#c2b49a'][i % 4]; x.globalAlpha = .55; const s = 1 + r() * 4; x.beginPath(); x.ellipse(r() * w, (.3 + r() * .7) * h, s, s * .7, r() * 3, 0, Math.PI * 2); x.fill(); }
+    x.globalAlpha = 1; x.fillStyle = '#4f6b2a'; for (let px = 0; px < w; px += 3) x.fillRect(px, 0, 2, 3 + r() * 9); // moss / grass lip
+  }, 8, 1);
+  const strata = mk(new THREE.CylinderGeometry(BASE_R + .02, BASE_R + .02, .34, 128, 1, true), new THREE.MeshStandardMaterial({ map: strataTex, roughness: .95, envMapIntensity: .3 }), 0, -.17, 0, scene);
+  strata.castShadow = false;
+  const baseTrim = mk(new THREE.TorusGeometry(BASE_R + .03, .05, 8, 160), GOLD, 0, -.34, 0, scene); baseTrim.rotation.x = Math.PI / 2;
+  const groundTop = mk(new THREE.CircleGeometry(BASE_R + .02, 128), new THREE.MeshStandardMaterial({ map: sawdustTex, roughness: .95 }), 0, .001, 0, scene);
   groundTop.rotation.x = -Math.PI / 2; groundTop.castShadow = false;
-  // brass plaque on the plinth
+  // brass plaque on a little walnut backing board, held by four rivets
   const plaqueTex = canvasTex(512, 128, (x, w, h) => {
-    x.fillStyle = '#caa04a'; x.fillRect(0, 0, w, h);
-    x.strokeStyle = '#7d5a1c'; x.lineWidth = 6; x.strokeRect(8, 8, w - 16, h - 16);
-    x.fillStyle = '#4a2f0c'; x.font = '54px Jua, "Gowun Dodum", sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('달빛 서커스 · 1926', w / 2, h / 2 + 4);
+    const g = x.createLinearGradient(0, 0, w, h); g.addColorStop(0, '#e2bd62'); g.addColorStop(.45, '#b88a35'); g.addColorStop(.55, '#d6ae55'); g.addColorStop(1, '#9c7228');
+    x.fillStyle = g; x.fillRect(0, 0, w, h);
+    x.strokeStyle = '#6b4a16'; x.lineWidth = 5; x.strokeRect(10, 10, w - 20, h - 20); x.lineWidth = 2; x.strokeRect(18, 18, w - 36, h - 36);
+    x.fillStyle = '#3d260a'; x.font = '50px Jua, "Gowun Dodum", sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('달빛 서커스 · 1926', w / 2, h / 2 + 4);
   });
-  const plaque = mk(new THREE.PlaneGeometry(3.2, .8), new THREE.MeshStandardMaterial({ map: plaqueTex, metalness: .6, roughness: .35 }), 0, -.8, BASE_R + .2, scene);
+  const PZ = BASE_R + .27;
+  mk(new THREE.BoxGeometry(3.6, 1.0, .06), plinthFoot.material, 0, -.62, PZ, scene).castShadow = false;
+  const plaque = mk(new THREE.PlaneGeometry(3.2, .8), new THREE.MeshStandardMaterial({ map: plaqueTex, metalness: .7, roughness: .3 }), 0, -.62, PZ + .035, scene);
   plaque.castShadow = false;
+  [[-1.5, -.27], [1.5, -.27], [-1.5, -.97], [1.5, -.97]].forEach(([x, y]) => mk(S(.04, 8, 6), GOLD, x, y, PZ + .04, scene).castShadow = false);
 
   /* ================= ring / stage ================= */
   const Y0 = 0.5;
-  mk(C(6, 6.15, .5, 96), 0x9e2230, 0, .25, 0, scene);
+  mk(C(6, 6, .5, 96), 0x9e2230, 0, .25, 0, scene);
   const stageTop = mk(new THREE.CircleGeometry(6, 96), new THREE.MeshPhysicalMaterial({ map: stageTex, roughness: .35, clearcoat: .5, clearcoatRoughness: .25, envMapIntensity: .6 }), 0, .502, 0, scene);
   stageTop.rotation.x = -Math.PI / 2; stageTop.castShadow = false;
-  [[6.06, .5, .12], [6.14, .04, .07]].forEach(r => { const t = mk(new THREE.TorusGeometry(r[0], r[2], 12, 120), GOLD, 0, r[1], 0, scene); t.rotation.x = Math.PI / 2; });
+  // ring curb: 16 painted wooden panels with a rounded top rail, separated by little gilded posts
+  const curbTex = canvasTex(256, 128, (x, w, h) => {
+    x.fillStyle = '#b3202f'; x.fillRect(0, 0, w, h);
+    const g = x.createLinearGradient(0, 0, 0, h); g.addColorStop(0, 'rgba(255,255,255,.12)'); g.addColorStop(1, 'rgba(0,0,0,.28)'); x.fillStyle = g; x.fillRect(0, 0, w, h);
+    x.strokeStyle = '#e8b54a'; x.lineWidth = 6; x.strokeRect(14, 22, w - 28, h - 40);
+    x.fillStyle = '#f6efe2'; x.save(); x.translate(w / 2, h / 2 + 2); x.beginPath();
+    for (let k = 0; k < 10; k++) { const rr = k % 2 ? 11 : 26, a = k / 10 * Math.PI * 2 - Math.PI / 2; x.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); }
+    x.fill(); x.restore();
+    x.fillStyle = '#efe4cf'; x.fillRect(0, 0, w, 14);
+  });
+  curbTex.repeat.set(1, 1);
+  const curbMat = new THREE.MeshStandardMaterial({ map: curbTex, roughness: .6, envMapIntensity: .6 });
+  const curbProf = [[6.0, 0], [6.36, 0], [6.36, .46], [6.33, .54], [6.25, .58], [6.11, .58], [6.03, .54], [6.0, .46], [6.0, 0]].map(p => new THREE.Vector2(p[0], p[1]));
+  const NCURB = 16, curbGap = .035;
+  // one panel is left out at the back so performers can walk in from the curtain
+  for (let i = 1; i < NCURB; i++) {
+    const c = Math.PI + i / NCURB * Math.PI * 2, a0 = c - Math.PI / NCURB + curbGap / 2;
+    mk(new THREE.LatheGeometry(curbProf, 10, a0, Math.PI * 2 / NCURB - curbGap), curbMat, 0, 0, 0, scene);
+    [c - Math.PI / NCURB].concat(i === NCURB - 1 ? [c + Math.PI / NCURB] : []).forEach(ap => {
+      const px = Math.sin(ap) * 6.18, pz = Math.cos(ap) * 6.18;
+      mk(C(.07, .08, .62, 10), GOLD, px, .31, pz, scene).castShadow = false;
+      mk(S(.08, 10, 8), GOLD, px, .66, pz, scene).castShadow = false;
+    });
+  }
 
   /* ================= cut-away big top tent ================= */
   const TENT_R = 9.2, WALL_H = 3.3, APEX = 11.8;
   const tStart = Math.PI - 1.95, tLen = 3.9;
   const fabric = stripes(22);
   const fabricRoof = stripes(22);
-  mk(new THREE.CylinderGeometry(TENT_R, TENT_R, WALL_H, 96, 1, true, tStart, tLen),
-    new THREE.MeshStandardMaterial({ map: fabric, roughness: .85, side: THREE.BackSide, shadowSide: THREE.DoubleSide, envMapIntensity: .4 }), 0, WALL_H / 2, 0, scene);
+  // canvas panels hung between ribs: the roof sags between seams and the side wall bows in between the side poles
+  const NRIB = 24, RIB = Math.PI * 2 / NRIB;
+  const ribFrac = th => { const f = ((th - Math.PI) / RIB) % 1; return Math.sin(Math.PI * (f < 0 ? f + 1 : f)); }; // 0 on a rib, 1 mid-panel
+  const doorFade = th => THREE.MathUtils.smoothstep(Math.abs(th - Math.PI), .26, .46);
+  const wallGeo = new THREE.CylinderGeometry(TENT_R, TENT_R, WALL_H, 192, 8, true, tStart, tLen);
+  { const p = wallGeo.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i), z = p.getZ(i), th = Math.atan2(x, z) < 0 ? Math.atan2(x, z) + Math.PI * 2 : Math.atan2(x, z);
+      const v = (y + WALL_H / 2) / WALL_H, bow = .2 * ribFrac(th) * Math.sin(Math.PI * Math.min(1, v * 1.05)) * doorFade(th);
+      const k = (TENT_R - bow) / TENT_R; p.setX(i, x * k); p.setZ(i, z * k);
+    }
+    wallGeo.computeVertexNormals(); }
+  const tentWall = mk(wallGeo, new THREE.MeshStandardMaterial({ map: fabric, roughness: .85, side: THREE.BackSide, shadowSide: THREE.DoubleSide, envMapIntensity: .4 }), 0, WALL_H / 2, 0, scene);
   const roofH = APEX - WALL_H;
-  const roofMesh = mk(new THREE.ConeGeometry(TENT_R, roofH, 96, 6, true, tStart, tLen),
-    new THREE.MeshStandardMaterial({ map: fabricRoof, color: 0xdcdcdc, roughness: .85, side: THREE.BackSide, envMapIntensity: .4 }), 0, WALL_H + roofH / 2, 0, scene);
+  const roofGeo = new THREE.ConeGeometry(TENT_R, roofH, 192, 14, true, tStart, tLen);
+  { const p = roofGeo.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), z = p.getZ(i), r = Math.hypot(x, z), th = Math.atan2(x, z) < 0 ? Math.atan2(x, z) + Math.PI * 2 : Math.atan2(x, z);
+      const u = r / TENT_R, env = Math.pow(Math.sin(Math.PI * Math.min(1, u)), .8) * (.35 + .65 * u);
+      p.setY(i, p.getY(i) - .55 * ribFrac(th) * env);
+    }
+    roofGeo.computeVertexNormals(); }
+  const roofMesh = mk(roofGeo, new THREE.MeshStandardMaterial({ map: fabricRoof, color: 0xdcdcdc, roughness: .85, side: THREE.BackSide, envMapIntensity: .4 }), 0, WALL_H + roofH / 2, 0, scene);
   roofMesh.castShadow = false; // let the key light reach the ring
   const roofY = r => APEX - r * (roofH / TENT_R);
   const pol = (r, th, y) => new V3(r * Math.sin(th), y, r * Math.cos(th));
@@ -541,10 +661,23 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     rod(pol(TENT_R, th, 0), pol(TENT_R, th, WALL_H), .08, GOLD);
     rod(pol(TENT_R, th, WALL_H), new V3(0, APEX, 0), .07, GOLD);
   });
-  for (let i = 0; i <= 40; i++) {
-    const th = tStart + tLen * i / 40;
-    if (i < 40) rod(pol(TENT_R, th, WALL_H), pol(TENT_R, tStart + tLen * (i + 1) / 40, WALL_H), .06, GOLD);
-  }
+  for (let i = 0; i < 40; i++) rod(pol(TENT_R, tStart + tLen * i / 40, WALL_H), pol(TENT_R, tStart + tLen * (i + 1) / 40, WALL_H), .06, GOLD);
+  // seam ropes along every rib on the underside of the roof, side poles under the ribs, guy ropes and stakes outside
+  const ropeMat = new THREE.MeshStandardMaterial({ color: LIN(0xd9c9a3), roughness: .9 });
+  const sidePoleMat = new THREE.MeshStandardMaterial({ map: poleTex, roughness: .55 });
+  const stakeMat = new THREE.MeshStandardMaterial({ color: LIN(0x6b4426), roughness: .8 });
+  const ribs = [];
+  for (let k = -NRIB; k <= NRIB; k++) { const th = Math.PI + k * RIB; if (th > tStart + .02 && th < tStart + tLen - .02) ribs.push(th); }
+  ribs.forEach((th, j) => {
+    rod(pol(TENT_R - .05, th, WALL_H - .02), new V3(0, APEX - .25, 0), .028, ropeMat);
+    if (Math.abs(th - Math.PI) < .3) return; // keep the performers' doorway clear
+    const sp = mk(C(.06, .07, WALL_H, 10), sidePoleMat, 0, 0, 0, scene); sp.position.copy(pol(TENT_R - .14, th, WALL_H / 2));
+    mk(S(.09, 10, 8), GOLD, 0, WALL_H / 2 + .05, 0, sp);
+    mk(C(.12, .14, .1, 10), DARKMETAL, 0, -WALL_H / 2 + .05, 0, sp);
+    const stake = pol(BASE_R - .35, th, 0);
+    rod(pol(TENT_R + .02, th, WALL_H - .05), stake.clone().setY(.12), .018, ropeMat);
+    mk(C(.025, .035, .26, 6), stakeMat, stake.x, .1, stake.z, scene).rotation.z = .25;
+  });
   // scalloped valance hanging inside the wall top
   const scallop = new THREE.CircleGeometry(.36, 14, Math.PI, Math.PI);
   const scA = new THREE.MeshStandardMaterial({ roughness: .8, side: THREE.DoubleSide }), scB = scA.clone();
@@ -636,12 +769,41 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
       if (sI % 2 === 0 && i % 2) bulbPositions.push(new V3(p.x, p.y + .02, p.z));
     }
   });
-  for (let i = 0; i < 60; i++) bulbPositions.push(pol(TENT_R - .25, tStart + tLen * (i + .5) / 60, WALL_H - .5));
-  const bulbs = new THREE.InstancedMesh(new THREE.SphereGeometry(.075, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false }), bulbPositions.length);
+  // festoon garland: a dark flex swagged from side pole to side pole round the wall, a brass socket and a bulb every few cm
+  const wireMat = new THREE.MeshStandardMaterial({ color: LIN(0x1a1512), roughness: .6 });
+  const sockets = [];
+  const swagEnds = [tStart + .06].concat(ribs.filter(th => Math.abs(th - Math.PI) >= .3), [tStart + tLen - .06]).sort((a, b) => a - b);
+  for (let j = 0; j < swagEnds.length - 1; j++) {
+    const a = pol(TENT_R - .28, swagEnds[j], WALL_H - .18), b = pol(TENT_R - .28, swagEnds[j + 1], WALL_H - .18);
+    if (Math.abs(swagEnds[j] - Math.PI) < .3 && Math.abs(swagEnds[j + 1] - Math.PI) < .3) continue;
+    const pts = [];
+    for (let i = 0; i <= 12; i++) { const u = i / 12, th = swagEnds[j] + (swagEnds[j + 1] - swagEnds[j]) * u; pts.push(pol(TENT_R - .28 - Math.sin(Math.PI * u) * .1, th, WALL_H - .18 - Math.sin(Math.PI * u) * .42)); }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const w = mk(new THREE.TubeGeometry(curve, 16, .014, 4, false), wireMat, 0, 0, 0, scene); w.castShadow = false;
+    const nb = Math.max(2, Math.round(a.distanceTo(b) / .42));
+    for (let i = 0; i < nb; i++) { const p = curve.getPoint((i + .5) / nb); sockets.push(p.clone()); bulbPositions.push(p.clone().setY(p.y - .1)); }
+  }
+  const socketMesh = new THREE.InstancedMesh(C(.03, .035, .07, 8), GOLD, sockets.length);
+  const bulbs = new THREE.InstancedMesh(new THREE.SphereGeometry(.07, 12, 9), new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false }), bulbPositions.length);
+  bulbs.geometry.scale(1, 1.25, 1);
   const dummy = new THREE.Object3D();
   const bulbBase = LIN(0xffd28a);
+  sockets.forEach((p, i) => { dummy.position.copy(p).setY(p.y - .04); dummy.updateMatrix(); socketMesh.setMatrixAt(i, dummy.matrix); });
+  socketMesh.castShadow = false; scene.add(socketMesh);
   bulbPositions.forEach((p, i) => { dummy.position.copy(p); dummy.updateMatrix(); bulbs.setMatrixAt(i, dummy.matrix); bulbs.setColorAt(i, bulbBase); });
   scene.add(bulbs);
+  [plinth, plinthFoot, ogee, cove, strata].forEach(m => m.receiveShadow = false); // grazing key light only made shadow acne on the sides
+  // weathering pass over the set (characters and props keep their clean toy finish)
+  weather(plinth.material, { scale: 1.6, mottle: .06, dust: 0, grime: .3, grimeH: .6, floorY: -1.08, edge: 0 });
+  weather(plinthFoot.material, { scale: 2.4, dust: .12, grime: .2, grimeH: .3, floorY: -1.6, edge: .35 });
+  weather(strata.material, { scale: 3, mottle: .1, dust: 0, grime: 0, edge: 0 });
+  weather(groundTop.material, { scale: 1.2, mottle: .12, rough: .05, dust: .08, grime: 0, edge: 0 });
+  weather(curbMat, { scale: 3, mottle: .06, dust: .2, grime: .35, grimeH: .3, edge: .45 });
+  weather(stageTop.material, { scale: 1.2, mottle: .025, rough: .08, dust: 0, grime: 0, edge: 0, scuffR: 5.45 });
+  weather(tentWall.material, { scale: .9, mottle: .08, rough: .1, dust: 0, grime: .4, grimeH: 1.3, edge: 0 });
+  weather(roofMesh.material, { scale: .55, mottle: .1, rough: .1, dust: 0, grime: 0, edge: 0 });
+  weather(sidePoleMat, { scale: 4, dust: .15, grime: .3, grimeH: .5, edge: .3 });
+  weather(ropeMat, { scale: 3, mottle: .12, dust: .1, grime: 0, edge: 0 });
   // performers' entrance on the back wall
   function drape(xs) {
     const g = new THREE.PlaneGeometry(1.4, 2.9, 28, 1);
@@ -1345,7 +1507,34 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
 
   /* ================= post-processing ================= */
   const ENV_NONMETAL = .45;
-  let composer = null, bloomPass = null, tiltH = null, tiltV = null, gradePass = null, aoPass = null;
+  let composer = null, bloomPass = null, tiltH = null, tiltV = null, gradePass = null, aoPass = null, dofPass = null;
+  // depth-of-field with a round bokeh: replaces the old screen-band tilt-shift whenever the AO pass has drawn a depth
+  // buffer this frame. Circle of confusion grows with the distance from the focus plane (the ring), 32-tap golden-angle
+  // disc, and samples that are sharper than the pixel are down-weighted so the in-focus act never smears onto the blur
+  const BokehShader = {
+    uniforms: { tDiffuse: { value: null }, tDepth: { value: null }, res: { value: new THREE.Vector2(1, 1) }, near: { value: .1 }, far: { value: 100 },
+      focus: { value: 30 }, range: { value: 2 }, maxBlur: { value: 6 } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+    fragmentShader: [
+      'uniform sampler2D tDiffuse; uniform sampler2D tDepth; uniform vec2 res; uniform float near; uniform float far; uniform float focus; uniform float range; uniform float maxBlur; varying vec2 vUv;',
+      'float dist(vec2 uv){ float d = texture2D(tDepth, uv).x; return (near * far) / (far - (far - near) * d); }',
+      'float coc(vec2 uv){ float z = dist(uv); return clamp((abs(z - focus) - range) / (focus * 0.28), 0.0, 1.0); }',
+      'void main(){',
+      '  float c0 = coc(vUv);',
+      '  vec4 acc = texture2D(tDiffuse, vUv); float tot = 1.0;',
+      '  if (c0 > 0.02) {',
+      '    for (int i = 0; i < 32; i++) {',
+      '      float fi = float(i) + 0.5; float rr = sqrt(fi / 32.0); float a = fi * 2.39996;',
+      '      vec2 uv = vUv + vec2(cos(a), sin(a)) * rr * maxBlur * c0 / res;',
+      '      float cs = coc(uv); float w = clamp(cs / max(c0 * 0.6, 0.001), 0.0, 1.0);',
+      '      vec4 s = texture2D(tDiffuse, uv); float l = dot(s.rgb, vec3(0.3, 0.59, 0.11));',
+      '      w *= 1.0 + smoothstep(0.7, 1.6, l) * 2.0;', // bright points bloom into discs: the bokeh balls of the bulbs
+      '      acc += s * w; tot += w;',
+      '    }',
+      '  }',
+      '  gl_FragColor = acc / tot;',
+      '}'].join('\n')
+  };
   const TiltShader = {
     uniforms: { tDiffuse: { value: null }, dir: { value: new THREE.Vector2(1, 0) }, res: { value: new THREE.Vector2(1, 1) }, focus: { value: .5 }, range: { value: .13 }, amount: { value: 1.6 } },
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
@@ -1418,11 +1607,21 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     let rt = (isGL2 && THREE.WebGLMultisampleRenderTarget && (window.devicePixelRatio || 1) < 1.6) ? new THREE.WebGLMultisampleRenderTarget(2, 2, opts) : new THREE.WebGLRenderTarget(2, 2, opts);
     composer = new THREE.EffectComposer(renderer, rt);
     composer.addPass(new THREE.RenderPass(scene, camera));
-    bloomPass = new THREE.UnrealBloomPass(new THREE.Vector2(256, 256), P.bloom, P.bloomRadius, .88);
+    bloomPass = new THREE.UnrealBloomPass(new THREE.Vector2(256, 256), P.bloom, P.bloomRadius, .85);
     composer.addPass(bloomPass);
     tiltH = new THREE.ShaderPass(TiltShader); tiltV = new THREE.ShaderPass(TiltShader);
     tiltV.uniforms.dir.value.set(0, 1);
     composer.addPass(tiltH); composer.addPass(tiltV);
+    dofPass = new THREE.ShaderPass(BokehShader); composer.addPass(dofPass);
+    const dofBase = dofPass.render.bind(dofPass);
+    dofPass.render = function (rdr, wb, rb, dt, mask) {
+      const u = this.uniforms, foc = (controls && P.orbit) ? controls.target : camTarget;
+      u.tDepth.value = aoPass ? aoPass.normalRenderTarget.depthTexture : null;
+      u.near.value = camera.near; u.far.value = camera.far;
+      u.focus.value = Math.max(1, camera.position.distanceTo(foc) + P.dofShift);
+      u.range.value = P.dofRange * Math.max(.35, u.focus.value / 32); u.maxBlur.value = P.dofBlur * (renderer.getPixelRatio() || 1) * innerHeight / 720;
+      dofBase(rdr, wb, rb, dt, mask);
+    };
     gradePass = new THREE.ShaderPass(GradeShader); composer.addPass(gradePass);
     if (THREE.SSAOPass && THREE.SSAOShader && THREE.SimplexNoise) {
       try {
@@ -1459,7 +1658,9 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   function applyLens() {
     if (!POST) { renderer.toneMappingExposure = P.exposure; return; }
     bloomPass.enabled = P.bloom > 0.001 && quality > 0; bloomPass.strength = P.bloom; bloomPass.radius = P.bloomRadius;
-    [tiltH, tiltV].forEach(p => { p.enabled = P.tilt; p.uniforms.focus.value = P.focus; p.uniforms.range.value = P.range; p.uniforms.amount.value = P.blur; });
+    const useDof = !!(P.tilt && aoPass && P.ao > .001 && quality >= 1);
+    dofPass.enabled = useDof;
+    [tiltH, tiltV].forEach(p => { p.enabled = P.tilt && !useDof; p.uniforms.focus.value = P.focus; p.uniforms.range.value = P.range; p.uniforms.amount.value = P.blur; });
     gradePass.uniforms.exposure.value = P.exposure; gradePass.uniforms.saturation.value = P.saturation;
     gradePass.uniforms.vignette.value = P.vignette; gradePass.uniforms.grain.value = P.grain;
     gradePass.uniforms.contrast.value = P.contrast; gradePass.uniforms.grade.value = P.grade; gradePass.uniforms.ca.value = P.ca;
@@ -1493,7 +1694,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   function resize() {
     const w = innerWidth, h = innerHeight;
     renderer.setSize(w, h, false);
-    if (composer) { composer.setSize(w, h); [tiltH, tiltV].forEach(p => p.uniforms.res.value.set(w, h)); gradePass.uniforms.res.value.set(w, h); }
+    if (composer) { composer.setSize(w, h); [tiltH, tiltV].forEach(p => p.uniforms.res.value.set(w, h)); gradePass.uniforms.res.value.set(w, h); dofPass.uniforms.res.value.set(w * renderer.getPixelRatio(), h * renderer.getPixelRatio()); }
     const side = (gui && !gui._closed && w > 820) ? gui.domElement.offsetWidth + 24 : 0;
     panelW = side;
     const keepPos = camera.position.clone(), keepQuat = camera.quaternion.clone();
@@ -1549,7 +1750,10 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     [['bg', '배경'], ['tentA', '천막 줄무늬 1'], ['tentB', '천막 줄무늬 2'], ['stage', '무대 바닥'], ['seats', '객석 의자'], ['table', '테이블 색조'], ['plinth', '받침대 색조'], ['rimL', '왼쪽 색조명'], ['rimR', '오른쪽 색조명'], ['bulb', '전구 색']].forEach(([k, n]) => fCol.addColor(COL, k).name(n).onChange(applyColors));
     const fN = gui.addFolder('미니어처 렌즈 · Lens');
     if (POST) {
-      fN.add(P, 'tilt').name('틸트시프트').onChange(applyLens);
+      fN.add(P, 'tilt').name('미니어처 흐림 (보케 DoF)').onChange(applyLens);
+      fN.add(P, 'dofRange', 0, 6, .05).name('DoF 선명 범위').onChange(applyLens);
+      fN.add(P, 'dofBlur', 0, 14, .1).name('DoF 보케 크기').onChange(applyLens);
+      fN.add(P, 'dofShift', -8, 8, .05).name('DoF 초점 앞뒤').onChange(applyLens);
       fN.add(P, 'focus', .2, .8, .005).name('초점 높이').onChange(applyLens);
       fN.add(P, 'range', 0, .4, .005).name('선명 범위').onChange(applyLens);
       fN.add(P, 'blur', 0, 4, .05).name('흐림 강도').onChange(applyLens);
@@ -4166,7 +4370,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   const flagMeshes = () => flags.map(f => f.m);
   const PERF_STEPS = [
     ['기본 상태', () => {}, () => {}],
-    ['틸트시프트 끔', () => { if (tiltH) tiltH.enabled = tiltV.enabled = false; }, () => applyLens()],
+    ['렌즈 흐림 끔', () => { if (tiltH) tiltH.enabled = tiltV.enabled = dofPass.enabled = false; }, () => applyLens()],
     ['블룸 끔', () => { if (bloomPass) bloomPass.enabled = false; }, () => applyLens()],
     ['후처리 전부 끔', () => { perfNoPost = true; }, () => { perfNoPost = false; }],
     ['그림자 끔', () => { key.castShadow = false; }, () => { key.castShadow = true; }],
