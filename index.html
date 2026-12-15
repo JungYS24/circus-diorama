@@ -337,7 +337,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   /* ================= settings (driven by the panel) ================= */
   const P = {
     spot: 3.8, kelvin: 3300, rim: 2.2, ambient: 0.1, beams: 0.5, bulbs: 2.6, haze: 0.35,
-    tilt: true, focus: 0.5, range: 0.13, blur: 1.6, dofRange: 2.2, dofBlur: 6, dofShift: 0, bloom: 0.38, bloomRadius: 0.45, exposure: 0.95, saturation: 1.12, vignette: 0.6, grain: 0.035,
+    tilt: true, focus: 0.5, range: 0.13, blur: 1.6, dofRange: 2.6, dofBlur: 4.5, dofShift: 0, bloom: 0.38, bloomRadius: 0.45, exposure: 0.95, saturation: 1.12, vignette: 0.6, grain: 0.035,
     ao: 1.2, aoRadius: 0.8, grade: 1.0, contrast: 0.45, ca: 0.6,
     orbit: true, autoRotate: true,
     speed: 1.0, cheer: true, dust: true, music: 0.5,
@@ -837,7 +837,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   /* ================= seating + audience ================= */
   const prof = [[6.6, 0], [6.6, .35], [7.35, .35], [7.35, .7], [8.1, .7], [8.1, 1.05], [8.85, 1.05], [8.85, 0]].map(p => new THREE.Vector2(p[0], p[1]));
   const gap = .5;
-  mk(new THREE.LatheGeometry(prof, 96, Math.PI + gap, Math.PI * 2 - gap * 2), new THREE.MeshStandardMaterial({ color: LIN(0x3a1d22), roughness: .8, side: THREE.DoubleSide }), 0, 0, 0, scene);
+  const standsMesh = mk(new THREE.LatheGeometry(prof, 96, Math.PI + gap, Math.PI * 2 - gap * 2), new THREE.MeshStandardMaterial({ color: LIN(0x3a1d22), roughness: .8, side: THREE.DoubleSide }), 0, 0, 0, scene);
   // small-theatre seating: sparse chairs all the way round the tiers (except the performers' entrance), rows staggered
   const seatSpots = [];
   [[6.97, .35, 0], [7.72, .7, .5], [8.47, 1.05, .25]].forEach(([r, y, off], row) => {
@@ -1639,7 +1639,20 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   /* ================= post-processing ================= */
   const ENV_NONMETAL = .45;
   let dofFocus = null; // set by the presentation tour so each shot refocuses on its own subject
-  const focusPoint = () => dofFocus || ((controls && P.orbit) ? controls.target : camTarget);
+  const afRay = new THREE.Raycaster(), afHit = new V3(), afPt = new V3(0, 1, 0), afC = new THREE.Vector2(0, -.05);
+  let afList = null, afAge = 0;
+  const focusPoint = () => {
+    if (dofFocus) return dofFocus;
+    // autofocus on what sits in the middle of the frame (floor of the ring, the stands, the tent...), eased so the lens
+    // breathes instead of snapping when the view moves; falls back to the orbit target when the centre sees nothing
+    if (!afList) afList = [stageTop, groundTop, standsMesh, tentWall, roofMesh, table, plinth];
+    if (afAge++ % 3 === 0) {
+      afRay.setFromCamera(afC, camera);
+      const h = afRay.intersectObjects(afList, false)[0];
+      afHit.copy(h ? h.point : ((controls && P.orbit) ? controls.target : camTarget));
+    }
+    return afPt.lerp(afHit, .12);
+  };
   let composer = null, bloomPass = null, tiltH = null, tiltV = null, gradePass = null, aoPass = null, dofPass = null;
   // depth-of-field with a round bokeh: replaces the old screen-band tilt-shift whenever the AO pass has drawn a depth
   // buffer this frame. Circle of confusion grows with the distance from the focus plane (the ring), 32-tap golden-angle
@@ -1651,18 +1664,19 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     fragmentShader: [
       'uniform sampler2D tDiffuse; uniform sampler2D tDepth; uniform vec2 res; uniform float near; uniform float far; uniform float focus; uniform float range; uniform float maxBlur; varying vec2 vUv;',
       'float dist(vec2 uv){ float d = texture2D(tDepth, uv).x; return (near * far) / (far - (far - near) * d); }',
-      'float coc(vec2 uv){ float z = dist(uv); return clamp((abs(z - focus) - range) / (focus * 0.28), 0.0, 1.0); }',
+      'float coc(vec2 uv){ float z = dist(uv); return clamp((abs(z - focus) - range) / (focus * 0.3), 0.0, 1.0); }',
       'void main(){',
       '  float c0 = coc(vUv);',
       '  vec4 acc = texture2D(tDiffuse, vUv); float tot = 1.0;',
       '  if (c0 > 0.02) {',
-      '    for (int i = 0; i < 32; i++) {',
-      '      float fi = float(i) + 0.5; float rr = sqrt(fi / 32.0); float a = fi * 2.39996;',
-      '      vec2 uv = vUv + vec2(cos(a), sin(a)) * rr * maxBlur * c0 / res;',
-      '      float cs = coc(uv); float w = clamp(cs / max(c0 * 0.6, 0.001), 0.0, 1.0);',
-      '      vec4 s = texture2D(tDiffuse, uv); float l = dot(s.rgb, vec3(0.3, 0.59, 0.11));',
-      '      w *= 1.0 + smoothstep(0.7, 1.6, l) * 2.0;', // bright points bloom into discs: the bokeh balls of the bulbs
-      '      acc += s * w; tot += w;',
+      '    float rot = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;', // interleaved-gradient jitter: no ghost copies
+      '    float R = maxBlur * c0;',
+      '    for (int i = 0; i < 40; i++) {',
+      '      float fi = float(i) + 0.5; float rr = sqrt(fi / 40.0); float a = fi * 2.39996 + rot;',
+      '      vec2 uv = vUv + vec2(cos(a), sin(a)) * rr * R / res;',
+      '      float cs = coc(uv);',
+      '      float w = clamp(cs * maxBlur - rr * R + 1.0, 0.0, 1.0);', // a sample counts only if its own blur disc reaches this pixel
+      '      acc += texture2D(tDiffuse, uv) * w; tot += w;',
       '    }',
       '  }',
       '  gl_FragColor = acc / tot;',
@@ -1731,7 +1745,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     scene.traverse(o => {
       if (!(o.isMesh || o.isPoints || o.isLine || o.isSprite)) return;
       const m = Array.isArray(o.material) ? o.material[0] : o.material;
-      if (o.userData.noAO || o.isPoints || o.isLine || o.isSprite || !m || m.transparent || m.colorWrite === false || m.blending === THREE.AdditiveBlending || m.isShaderMaterial || m.isMeshBasicMaterial) aoHidden.push(o);
+      if (o.userData.noAO || o.isPoints || o.isLine || o.isSprite || !m || (m.transparent && (m.opacity < .95 || o.userData.pickProxy)) || m.visible === false || m.colorWrite === false || m.blending === THREE.AdditiveBlending || m.isShaderMaterial || m.isMeshBasicMaterial) aoHidden.push(o);
     });
   }
   if (POST) {
