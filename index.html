@@ -765,18 +765,23 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   const flagCols = [0xd8323c, 0xf2c230, 0x2c8fd6, 0x3aa856, 0xf27a2a];
   const flags = [];
   const bulbPositions = [];
-  [-1.5, -.75, 0, .75, 1.5].forEach((off, sI) => {
-    const th = Math.PI + off;
+  // 8 festoon strands from the apex down to the wall top: a dark flex on a catenary, 24 bulbs on each, pennants between
+  const apexWire = new THREE.MeshStandardMaterial({ color: LIN(0x1a1512), roughness: .6 });
+  const APEX_STRANDS = 8, APEX_BULBS = 24;
+  for (let sI = 0; sI < APEX_STRANDS; sI++) {
+    const th = Math.PI + (sI / (APEX_STRANDS - 1) - .5) * 3.3;
     const a = new V3(0, APEX - .8, 0), b = pol(TENT_R - .2, th, WALL_H + .1);
-    for (let i = 1; i < 16; i++) {
-      const u = i / 16;
-      const p = new V3().lerpVectors(a, b, u); p.y -= Math.sin(u * Math.PI) * 1.1;
+    const at = u => { const p = new V3().lerpVectors(a, b, u); p.y -= Math.sin(u * Math.PI) * 1.1; return p; };
+    const pts = []; for (let i = 0; i <= 20; i++) pts.push(at(i / 20));
+    const w = mk(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 40, .012, 4, false), apexWire, 0, 0, 0, scene); w.castShadow = false; w.userData.noAO = true;
+    for (let i = 0; i < APEX_BULBS; i++) { const p = at((i + .7) / (APEX_BULBS + .4)); bulbPositions.push(p.setY(p.y - .07)); }
+    for (let i = 1; i < 11; i++) {
+      const p = at(i / 11);
       const f = mk(flagGeo, T(flagCols[(i + sI) % 5], { clearcoat: 0, roughness: .7 }), p.x, p.y - .17, p.z, scene);
       f.rotation.set(Math.PI, th, 0); f.scale.z = .25; f.castShadow = false; f.receiveShadow = false;
       flags.push({ m: f, ph: i * .7 + sI });
-      if (sI % 2 === 0 && i % 2) bulbPositions.push(new V3(p.x, p.y + .02, p.z));
     }
-  });
+  }
   // festoon garland: a dark flex swagged from side pole to side pole round the wall, a brass socket and a bulb every few cm
   const wireMat = new THREE.MeshStandardMaterial({ color: LIN(0x1a1512), roughness: .6 });
   const sockets = [];
@@ -800,6 +805,11 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   socketMesh.castShadow = false; scene.add(socketMesh);
   bulbPositions.forEach((p, i) => { dummy.position.copy(p); dummy.updateMatrix(); bulbs.setMatrixAt(i, dummy.matrix); bulbs.setColorAt(i, bulbBase); });
   scene.add(bulbs);
+  // practicals: 6 real point lights hidden in the garland so the bulbs actually spill warm light on the wall, the top
+  // rows of the stands and the band (no shadows; distance-limited; switched off on the low quality tier)
+  const practicals = [-1.25, -.55, .55, 1.25].map(o => pol(TENT_R - .7, Math.PI + o, WALL_H - .5))
+    .concat([new V3(-2.6, 7.2, -4.2), new V3(2.6, 7.2, -4.2)]).map((p, i) => {
+      const L = new THREE.PointLight(LIN(0xffc27a), 0, 7.5, 2); L.position.copy(p); L.userData.ph = i * 1.7; scene.add(L); return L; });
   [plinth, plinthFoot, ogee, cove, strata].forEach(m => m.receiveShadow = false); // grazing key light only made shadow acne on the sides
   // weathering pass over the set (characters and props keep their clean toy finish)
   weather(plinth.material, { scale: 1.6, mottle: .06, dust: 0, grime: .3, grimeH: .6, floorY: -1.08, edge: 0 });
@@ -1852,6 +1862,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     const ms = q === 2 ? 1536 : q === 1 ? 1024 : 512;
     if (key.shadow.mapSize.x !== ms) { key.shadow.mapSize.set(ms, ms); if (key.shadow.map) { key.shadow.map.dispose(); key.shadow.map = null; } }
     renderer.shadowMap.type = q === 0 ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+    practicals.forEach(L => { L.visible = q > 0; });
     resize(); applyLens();
     if (gui) gui.title('Circus Diorama · ' + ['low', 'medium', 'high'][q]);
     if (qualityCtrl) qualityCtrl.updateDisplay();
@@ -4448,6 +4459,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
       bulbs.instanceColor.setXYZ(i, tmp.x, tmp.y, tmp.z);
     }
     bulbs.instanceColor.needsUpdate = true;
+    practicals.forEach(L => { L.intensity = (quality > 0 ? 1 : 0) * P.bulbs * LM.bulb * .55 * (.75 + .25 * Math.sin(time * (finaleT >= 0 ? 13 : 4.5) * .5 + L.userData.ph)); });
     cheer = Math.max(0, cheer - raw * (confettiOn ? .12 : .5)); ovation = Math.max(0, ovation - raw * .16);
     updateFans(time); updateDust(raw, time); updateConfetti(dt, time);
     if ((needPick || pointerIn) && time - lastPick > .1) { needPick = false; lastPick = time; setHover(pointerIn ? pick(px, py) : null); }
