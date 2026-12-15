@@ -645,14 +645,16 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   const tentWall = mk(wallGeo, new THREE.MeshStandardMaterial({ map: fabric, roughness: .85, side: THREE.BackSide, shadowSide: THREE.DoubleSide, envMapIntensity: .4 }), 0, WALL_H / 2, 0, scene);
   const roofH = APEX - WALL_H;
   const roofGeo = new THREE.ConeGeometry(TENT_R, roofH, 192, 14, true, tStart, tLen);
-  { const p = roofGeo.attributes.position;
+  { const p = roofGeo.attributes.position, rc = [];
     for (let i = 0; i < p.count; i++) {
       const x = p.getX(i), z = p.getZ(i), r = Math.hypot(x, z), th = Math.atan2(x, z) < 0 ? Math.atan2(x, z) + Math.PI * 2 : Math.atan2(x, z);
       const u = r / TENT_R, env = Math.pow(Math.sin(Math.PI * Math.min(1, u)), .8) * (.35 + .65 * u);
-      p.setY(i, p.getY(i) - .55 * ribFrac(th) * env);
+      const rf = ribFrac(th); p.setY(i, p.getY(i) - .8 * rf * env);
+      const c = .74 + .26 * Math.pow(rf, .6); rc.push(c, c * .985, c * .97); // seams read darker (doubled canvas + stitching shadow)
     }
+    roofGeo.setAttribute('color', new THREE.Float32BufferAttribute(rc, 3));
     roofGeo.computeVertexNormals(); }
-  const roofMesh = mk(roofGeo, new THREE.MeshStandardMaterial({ map: fabricRoof, color: 0xdcdcdc, roughness: .85, side: THREE.BackSide, envMapIntensity: .4 }), 0, WALL_H + roofH / 2, 0, scene);
+  const roofMesh = mk(roofGeo, new THREE.MeshStandardMaterial({ map: fabricRoof, color: 0xdcdcdc, vertexColors: true, roughness: .85, side: THREE.BackSide, envMapIntensity: .4 }), 0, WALL_H + roofH / 2, 0, scene);
   roofMesh.castShadow = false; // let the key light reach the ring
   const roofY = r => APEX - r * (roofH / TENT_R);
   const pol = (r, th, y) => new V3(r * Math.sin(th), y, r * Math.cos(th));
@@ -747,7 +749,13 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   function updateHaze(time) {
     if (hazeTick++ % 120 === 0) dimEnv();
     beamMat.uniforms.time.value = time;
-    hazes.forEach(h => { h.sp.position.set(h.x + Math.sin(time * .13 + h.ph) * .4, Y0 + h.y + Math.sin(time * .21 + h.ph) * .15, h.z); h.sp.material.rotation = time * .02 + h.ph; });
+    // close-ups: the big additive haze glows and the bloom wash the picture out when the lens is right inside them, so
+    // fade each glow with its distance to the camera and ease bloom down / contrast up as the camera nears its subject
+    const near = THREE.MathUtils.smoothstep(camera.position.distanceTo(focusPoint()), 6, 24);
+    hazes.forEach(h => { h.sp.position.set(h.x + Math.sin(time * .13 + h.ph) * .4, Y0 + h.y + Math.sin(time * .21 + h.ph) * .15, h.z); h.sp.material.rotation = time * .02 + h.ph;
+      h.sp.material.opacity = P.haze * h.sp.material.userData.base * LM.haze * (.3 + .7 * near) * THREE.MathUtils.smoothstep(camera.position.distanceTo(h.sp.position), 2.5, 9); });
+    if (bloomPass) bloomPass.strength = P.bloom * (.55 + .45 * near);
+    if (gradePass) gradePass.uniforms.contrast.value = P.contrast + .12 * (1 - near);
   }
   const trapeze = new THREE.Group(); trapeze.position.set(0, 4.85, -5.45); scene.add(trapeze);
   [-.55, .55].forEach(x => mk(C(.015, .015, 1.6, 6), 0xe8dcc5, x, -.8, 0, trapeze));
@@ -795,7 +803,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   [plinth, plinthFoot, ogee, cove, strata].forEach(m => m.receiveShadow = false); // grazing key light only made shadow acne on the sides
   // weathering pass over the set (characters and props keep their clean toy finish)
   weather(plinth.material, { scale: 1.6, mottle: .06, dust: 0, grime: .3, grimeH: .6, floorY: -1.08, edge: 0 });
-  weather(plinthFoot.material, { scale: 2.4, dust: .12, grime: .2, grimeH: .3, floorY: -1.6, edge: .35 });
+  weather(plinthFoot.material, { scale: 7, mottle: .05, dust: .1, grime: .2, grimeH: .3, floorY: -1.6, edge: .35 });
   weather(strata.material, { scale: 3, mottle: .1, dust: 0, grime: 0, edge: 0 });
   weather(groundTop.material, { scale: 1.2, mottle: .12, rough: .05, dust: .08, grime: 0, edge: 0 });
   weather(curbMat, { scale: 3, mottle: .06, dust: .2, grime: .35, grimeH: .3, edge: .45 });
@@ -889,6 +897,119 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     }
     mk(new THREE.BoxGeometry(.5, .3, .5), 0x6b3a1e, b[0], .15, b[1] + .1, scene);
   });
+
+  /* ================= set dressing: travelling-circus props round the ring and on the workbench ================= */
+  // sizes follow the audience figures (a person is about .6u tall); nothing new sits within .8u of a clickable act
+  const woodMat = weather(new THREE.MeshStandardMaterial({ color: LIN(0x9a6a3e), roughness: .75 }), { scale: 5, dust: .25, grime: .2, grimeH: .25, floorY: 0, edge: .4 });
+  const darkWoodMat = weather(new THREE.MeshStandardMaterial({ color: LIN(0x5a3520), roughness: .7 }), { scale: 5, dust: .2, grime: .15, edge: .4 });
+  const redPaint = weather(new THREE.MeshStandardMaterial({ color: LIN(0xb3202f), roughness: .5 }), { scale: 4, dust: .2, grime: .25, grimeH: .3, edge: .5 });
+  const creamPaint = weather(new THREE.MeshStandardMaterial({ color: LIN(0xf0e2c4), roughness: .55 }), { scale: 4, dust: .2, grime: .2, grimeH: .3, edge: .4 });
+  const placeOn = (g, r, th, faceIn) => { g.position.copy(pol(r, th, 0)); g.rotation.y = th + (faceIn ? Math.PI : 0); scene.add(g); return g; };
+  const signTex = (w, h, draw) => canvasTex(w, h, (x, W, H) => { x.fillStyle = '#efe2c2'; x.fillRect(0, 0, W, H);
+    const r = rnd(w + h); for (let i = 0; i < 60; i++) { x.fillStyle = 'rgba(120,80,40,' + (.03 + r() * .06) + ')'; x.fillRect(0, r() * H, W, 1 + r() * 3); }
+    x.strokeStyle = '#7a1622'; x.lineWidth = Math.max(4, W / 60); x.strokeRect(x.lineWidth, x.lineWidth, W - x.lineWidth * 2, H - x.lineWidth * 2);
+    x.textAlign = 'center'; x.textBaseline = 'middle'; draw(x, W, H); });
+  const propWheel = (rad, parent, x, y, z) => {
+    const g = new THREE.Group(); g.position.set(x, y, z); g.rotation.z = Math.PI / 2; parent.add(g);
+    const rim = mk(new THREE.TorusGeometry(rad, rad * .12, 6, 20), redPaint, 0, 0, 0, g); rim.rotation.x = Math.PI / 2;
+    mk(C(rad * .2, rad * .2, rad * .3, 10), GOLD, 0, 0, 0, g);
+    for (let k = 0; k < 8; k++) { const sp = mk(C(rad * .05, rad * .05, rad * 1.9, 5), creamPaint, 0, 0, 0, g); sp.rotation.x = Math.PI / 2; sp.rotation.y = k / 8 * Math.PI; sp.castShadow = false; }
+    return g;
+  };
+  // P02 circus wagon: red box with a cream roof, gilt trim, lettered side board and four spoked wheels
+  { const g = placeOn(new THREE.Group(), 9.95, -1.18, false); g.rotation.y -= Math.PI / 2; // left, just past the tent's cut edge (the paper bag owns -.7)
+    const L = 1.3, Wd = .62, Hh = .62;
+    mk(new THREE.BoxGeometry(Wd, Hh, L), redPaint, 0, .2 + Hh / 2, 0, g);
+    const roof = mk(new THREE.CylinderGeometry(Wd * .62, Wd * .62, L + .12, 16, 1, false, -Math.PI / 2, Math.PI), creamPaint, 0, .2 + Hh, 0, g);
+    roof.rotation.set(Math.PI / 2, 0, 0); roof.scale.set(1, 1, .45);
+    [-1, 1].forEach(s => { mk(new THREE.BoxGeometry(.02, .04, L + .02), GOLD, s * (Wd / 2 + .005), .2 + Hh - .03, 0, g).castShadow = false; mk(new THREE.BoxGeometry(.02, .04, L + .02), GOLD, s * (Wd / 2 + .005), .23, 0, g).castShadow = false; });
+    const wt = signTex(512, 128, (x, W, H) => { x.fillStyle = '#7a1622'; x.font = 'bold 58px Jua, "Gowun Dodum", sans-serif'; x.fillText('달빛 서커스단', W / 2, H / 2 + 3); });
+    const board = mk(new THREE.PlaneGeometry(L * .78, .2), new THREE.MeshStandardMaterial({ map: wt, roughness: .6 }), Wd / 2 + .012, .2 + Hh * .55, 0, g); board.rotation.y = Math.PI / 2; board.castShadow = false;
+    [[-1, -1], [-1, 1], [1, -1], [1, 1]].forEach(([sx, sz]) => propWheel(.2, g, sx * (Wd / 2 + .04), .2, sz * L * .34));
+    mk(new THREE.BoxGeometry(.04, .04, .7), darkWoodMat, 0, .16, L / 2 + .35, g).rotation.x = -.25; // tongue
+    mk(new THREE.BoxGeometry(.3, .05, .25), darkWoodMat, 0, .2 + Hh * .3, -L / 2 - .1, g); // rear step
+  }
+  // P03 ticket booth: striped kiosk with a scalloped roof, a window and a paper roll of tickets
+  { const g = placeOn(new THREE.Group(), 9.85, 1.2, false); // right, mirroring the wagon (the clown hat owns .66)
+    const kioskTex = canvasTex(256, 64, (x, w, h) => { for (let i = 0; i < 8; i++) { x.fillStyle = i % 2 ? '#f0e2c4' : '#b3202f'; x.fillRect(i * w / 8, 0, w / 8, h); } }, 1, 1);
+    mk(new THREE.CylinderGeometry(.36, .38, .8, 16), weather(new THREE.MeshStandardMaterial({ map: kioskTex, roughness: .6 }), { scale: 4, dust: 0, grime: .3, grimeH: .3, edge: 0 }), 0, .4, 0, g);
+    const win = mk(new THREE.PlaneGeometry(.34, .2), new THREE.MeshStandardMaterial({ color: LIN(0x2a1408), roughness: .4, emissive: LIN(0xffb860), emissiveIntensity: .35 }), 0, .55, .372, g); win.castShadow = false;
+    mk(new THREE.BoxGeometry(.42, .03, .12), darkWoodMat, 0, .44, .4, g);
+    mk(new THREE.ConeGeometry(.5, .32, 16), redPaint, 0, .96, 0, g);
+    for (let k = 0; k < 16; k++) { const th = k / 16 * Math.PI * 2, sc = mk(new THREE.CircleGeometry(.07, 8, Math.PI, Math.PI), k % 2 ? creamPaint : redPaint, Math.sin(th) * .49, .8, Math.cos(th) * .49, g); sc.rotation.y = th; sc.castShadow = false; sc.material.side = THREE.DoubleSide; }
+    mk(S(.05, 10, 8), GOLD, 0, 1.16, 0, g);
+    const tk = signTex(256, 64, (x, W, H) => { x.fillStyle = '#7a1622'; x.font = 'bold 40px Jua, sans-serif'; x.fillText('매표소 TICKETS', W / 2, H / 2 + 2); });
+    const tb = mk(new THREE.PlaneGeometry(.46, .12), new THREE.MeshStandardMaterial({ map: tk, roughness: .6 }), 0, .72, .385, g); tb.castShadow = false;
+    const roll = mk(C(.05, .05, .06, 12), new THREE.MeshStandardMaterial({ color: LIN(0xe8b54a), roughness: .7 }), .14, .48, .42, g); roll.rotation.z = Math.PI / 2;
+    const strip = mk(new THREE.PlaneGeometry(.05, .14), new THREE.MeshStandardMaterial({ color: LIN(0xe8b54a), roughness: .7, side: THREE.DoubleSide }), .14, .39, .47, g); strip.castShadow = false;
+  }
+  // P04 hand-lettered signs: show times on an easel, an arrow to the box office
+  const easel = (r, th, tex, w, h) => { const g = placeOn(new THREE.Group(), r, th, false);
+    [-1, 1].forEach(s => { const l = mk(C(.015, .015, h + .5, 5), darkWoodMat, s * w * .4, (h + .5) / 2, 0, g); l.rotation.z = s * .08; });
+    const back = mk(C(.015, .015, h + .45, 5), darkWoodMat, 0, (h + .4) / 2, -.12, g); back.rotation.x = -.25;
+    const b = mk(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ map: tex, roughness: .7, side: THREE.DoubleSide }), 0, .32 + h / 2, .02, g); b.rotation.x = -.08; b.castShadow = false; return g; };
+  easel(9.75, .26, signTex(256, 320, (x, W, H) => { x.fillStyle = '#7a1622'; x.font = 'bold 44px Jua, sans-serif'; x.fillText('오늘의 공연', W / 2, 56);
+    x.fillStyle = '#2b1a10'; x.font = '34px Jua, sans-serif'; ['1회  19:00', '2회  21:00', '특별 · 인간 대포!'].forEach((t, i) => x.fillText(t, W / 2, 128 + i * 56)); }), .44, .55);
+  easel(9.85, -.27, signTex(320, 160, (x, W, H) => { x.fillStyle = '#7a1622'; x.font = 'bold 56px Jua, sans-serif'; x.fillText('THIS WAY', W / 2, 62); x.font = 'bold 60px sans-serif'; x.fillText('→', W / 2, 118); }), .5, .25);
+  // P05 popcorn cart with a glass case, striped canopy and popcorn spilled round the wheels
+  { const g = placeOn(new THREE.Group(), 9.85, -.47, false);
+    mk(new THREE.BoxGeometry(.5, .28, .32), redPaint, 0, .3, 0, g);
+    const glass = mk(new THREE.BoxGeometry(.46, .3, .28), new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: .05, transmission: .9, transparent: true, opacity: .35 }), 0, .6, 0, g); glass.castShadow = false;
+    mk(new THREE.BoxGeometry(.44, .14, .26), new THREE.MeshStandardMaterial({ color: LIN(0xf5dc8c), roughness: .9 }), 0, .52, 0, g);
+    mk(new THREE.BoxGeometry(.5, .02, .32), GOLD, 0, .755, 0, g);
+    [-1, 1].forEach(s => mk(C(.012, .012, .4, 5), GOLD, s * .22, .95, 0, g));
+    const can = mk(new THREE.ConeGeometry(.36, .14, 12), creamPaint, 0, 1.2, 0, g);
+    [-1, 1].forEach(s => propWheel(.13, g, s * .27, .13, 0));
+    const pg = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(.018, 0), new THREE.MeshStandardMaterial({ color: LIN(0xfff0c0), roughness: .9 }), 70);
+    const rr = rnd(9);
+    for (let i = 0; i < 70; i++) { if (i < 45) dummy.position.set((rr() - .5) * .9, .012, (rr() - .3) * .8); else dummy.position.set((rr() - .5) * .4, .6 + rr() * .05, (rr() - .5) * .22);
+      dummy.rotation.set(rr() * 3, rr() * 3, 0); dummy.updateMatrix(); pg.setMatrixAt(i, dummy.matrix); }
+    pg.castShadow = false; g.add(pg);
+  }
+  // P06 prop crates by the band, stencilled, stacked two high
+  const crateTex = t => canvasTex(256, 256, (x, w, h) => { woodDraw('#9a6a3e', '#5e3b20', '#c08f5c', t.length)(x, w, h);
+    x.strokeStyle = 'rgba(50,25,10,.7)'; x.lineWidth = 4; [64, 128, 192].forEach(y => { x.beginPath(); x.moveTo(0, y); x.lineTo(w, y); x.stroke(); });
+    x.fillStyle = '#4a1a12'; x.font = 'bold 46px Jua, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.globalAlpha = .85; x.fillText(t, w / 2, h / 2); x.globalAlpha = 1;
+    x.strokeStyle = '#3a2614'; x.lineWidth = 16; x.strokeRect(8, 8, w - 16, h - 16); });
+  const crateMats = ['CIRCUS', '취급주의', 'MAGIC', '곡예 소품'].map(t => weather(new THREE.MeshStandardMaterial({ map: crateTex(t), roughness: .75 }), { scale: 5, dust: .3, grime: .2, grimeH: .25, edge: .4 }));
+  [[-3.35, -8.15, .2, 0, 0], [-3.4, -8.1, -.15, 1, .42], [3.35, -8.15, -.25, 2, 0], [3.25, -8.25, .3, 3, .42]].forEach(([x, z, ry, mi, y]) => {
+    const s = y ? .34 : .42, c = mk(new THREE.BoxGeometry(s, s, s), crateMats[mi], x, y + s / 2, z, scene); c.rotation.y = ry; });
+  // P07 ringmaster's podium by the curtain with a brass megaphone resting on top
+  { const g = new THREE.Group(); g.position.set(1.78, 0, -8.5); g.rotation.y = Math.PI - .35; scene.add(g);
+    mk(new THREE.CylinderGeometry(.2, .26, .62, 8), redPaint, 0, .31, 0, g);
+    mk(new THREE.CylinderGeometry(.27, .27, .05, 8), GOLD, 0, .64, 0, g);
+    mk(new THREE.TorusGeometry(.235, .018, 6, 8), GOLD, 0, .2, 0, g).rotation.x = Math.PI / 2;
+    const meg = mk(new THREE.CylinderGeometry(.11, .025, .32, 14, 1, true), GOLD, .02, .74, 0, g); meg.rotation.z = Math.PI / 2 + .1; meg.material = GOLD;
+    mk(C(.02, .02, .1, 6), darkWoodMat, -.18, .73, 0, g).rotation.z = Math.PI / 2;
+    const star = signTex(128, 128, (x, W, H) => { x.fillStyle = '#c8962e'; x.font = 'bold 90px serif'; x.fillText('★', W / 2, H / 2 + 6); });
+    const st = mk(new THREE.PlaneGeometry(.2, .2), new THREE.MeshStandardMaterial({ map: star, transparent: true, alphaTest: .5, roughness: .5 }), 0, .4, .245, g); st.castShadow = false;
+  }
+  // P08 confetti left over from earlier shows, scattered over the stands
+  { const n = 520, cf = new THREE.InstancedMesh(new THREE.PlaneGeometry(.05, .03), new THREE.MeshStandardMaterial({ roughness: .6, side: THREE.DoubleSide }), n);
+    const tiers = [[6.65, 7.3, .352], [7.4, 8.05, .702], [8.15, 8.8, 1.052]], rr = rnd(31), cc = new THREE.Color();
+    const cols = [0xd8323c, 0xf2c230, 0x2c8fd6, 0x3aa856, 0xf27a2a, 0xffffff, 0xff7fbf];
+    for (let i = 0; i < n; i++) { const t = tiers[i % 3]; let th; do { th = rr() * Math.PI * 2; } while (Math.abs(th - Math.PI) < .55);
+      const r = t[0] + rr() * (t[1] - t[0]); dummy.position.set(r * Math.sin(th), t[2], r * Math.cos(th)); dummy.rotation.set(-Math.PI / 2 + (rr() - .5) * .3, 0, rr() * 6.3); dummy.updateMatrix();
+      cf.setMatrixAt(i, dummy.matrix); cf.setColorAt(i, cc.copy(LIN(cols[i % cols.length]))); }
+    cf.castShadow = false; cf.userData.noAO = true; scene.add(cf);
+  }
+  // P09 the maker's traces on the workbench: tweezers, a glue tube with a dried drip, a paint pot with its brush
+  { const g = new THREE.Group(); g.position.set(13.2, -1.6, 4.2); g.rotation.y = -.5; scene.add(g);
+    const steel = new THREE.MeshStandardMaterial({ color: LIN(0x8a8f99), metalness: 1, roughness: .22 });
+    [-1, 1].forEach(s => { const a = mk(new THREE.BoxGeometry(.12, .03, 3.6), steel, s * .14, .05, 0, g); a.rotation.y = s * .04; });
+    mk(new THREE.BoxGeometry(.4, .06, .3), steel, 0, .05, -1.75, g);
+    const tube = new THREE.Group(); tube.position.set(1.6, .2, 1.4); tube.rotation.y = .9; g.add(tube);
+    const tb = mk(C(.2, .2, 2.0, 16), new THREE.MeshStandardMaterial({ color: LIN(0xe6e1d6), metalness: .5, roughness: .35 }), 0, 0, 0, tube); tb.rotation.x = Math.PI / 2; tb.scale.x = 1;
+    const tip = mk(new THREE.ConeGeometry(.2, .45, 16), new THREE.MeshStandardMaterial({ color: LIN(0xd23b2f), roughness: .5 }), 0, 0, 1.2, tube); tip.rotation.x = Math.PI / 2;
+    mk(new THREE.BoxGeometry(.42, .06, .2), new THREE.MeshStandardMaterial({ color: LIN(0xd0ccc2), metalness: .6, roughness: .4 }), 0, 0, -1.02, tube);
+    const drip = mk(new THREE.SphereGeometry(.25, 14, 8), new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: .05, transmission: .6, transparent: true, opacity: .55, clearcoat: 1 }), 1.7, .03, 2.65, g); drip.scale.set(1.3, .12, 1); drip.castShadow = false;
+    mk(C(.5, .5, .55, 20), new THREE.MeshStandardMaterial({ color: LIN(0xe8e8ea), roughness: .3 }), -1.5, .28, 1.8, g);
+    mk(C(.46, .46, .02, 20), new THREE.MeshStandardMaterial({ color: LIN(0x1c2a62), roughness: .25 }), -1.5, .56, 1.8, g).castShadow = false;
+    const brush = new THREE.Group(); brush.position.set(-1.25, .6, 1.8); brush.rotation.set(0, .3, -.85); g.add(brush);
+    mk(C(.05, .06, 2.2, 8), new THREE.MeshStandardMaterial({ color: LIN(0x2a1a12), roughness: .4 }), 0, 1.1, 0, brush);
+    mk(C(.07, .07, .3, 8), steel, 0, -.05, 0, brush);
+    mk(new THREE.ConeGeometry(.07, .25, 8), new THREE.MeshStandardMaterial({ color: LIN(0x1c2a62), roughness: .8 }), 0, -.32, 0, brush).rotation.x = Math.PI;
+  }
 
   /* ================= interactive targets ================= */
   const targets = [];
@@ -1507,6 +1628,8 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
 
   /* ================= post-processing ================= */
   const ENV_NONMETAL = .45;
+  let dofFocus = null; // set by the presentation tour so each shot refocuses on its own subject
+  const focusPoint = () => dofFocus || ((controls && P.orbit) ? controls.target : camTarget);
   let composer = null, bloomPass = null, tiltH = null, tiltV = null, gradePass = null, aoPass = null, dofPass = null;
   // depth-of-field with a round bokeh: replaces the old screen-band tilt-shift whenever the AO pass has drawn a depth
   // buffer this frame. Circle of confusion grows with the distance from the focus plane (the ring), 32-tap golden-angle
@@ -1615,7 +1738,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     dofPass = new THREE.ShaderPass(BokehShader); composer.addPass(dofPass);
     const dofBase = dofPass.render.bind(dofPass);
     dofPass.render = function (rdr, wb, rb, dt, mask) {
-      const u = this.uniforms, foc = (controls && P.orbit) ? controls.target : camTarget;
+      const u = this.uniforms, foc = focusPoint();
       u.tDepth.value = aoPass ? aoPass.normalRenderTarget.depthTexture : null;
       u.near.value = camera.near; u.far.value = camera.far;
       u.focus.value = Math.max(1, camera.position.distanceTo(foc) + P.dofShift);
@@ -4207,7 +4330,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
   }
   const tourTo = new V3(), tourAt = new V3();
   function updateTour(raw, time) {
-    if (!TOUR.on) return false;
+    if (!TOUR.on) { dofFocus = null; return false; }
     const sh = TOUR.shot; TOUR.t += raw;
     // glide over 1.8s (eased), then drift slowly round the subject so the hold never looks frozen
     const k = easeIO(Math.min(1, TOUR.t / 1.8));
@@ -4216,7 +4339,7 @@ body.touring .hud .title, body.touring .lil-gui.root { opacity: 0; pointer-event
     tmp.subVectors(tourTo, tourAt).applyAxisAngle(UPV, drift); tourTo.copy(tourAt).add(tmp);
     camera.position.lerpVectors(TOUR.fromP, tourTo, k);
     TOUR.curT.lerpVectors(TOUR.fromT, tourAt, k);
-    camera.lookAt(TOUR.curT);
+    camera.lookAt(TOUR.curT); dofFocus = TOUR.curT;
     const waiting = TOUR.wait && !TOUR.wait() && TOUR.t < 40;
     if (TOUR.wait && !waiting && TOUR.t > 3) TOUR.wait = null;
     if (!waiting && TOUR.t >= sh.dur) tourShot(TOUR.i + 1);
